@@ -8,10 +8,13 @@
 (define-constant ERR_DUPLICATE_OWNER (err u107))
 (define-constant ERR_ZERO_ADDRESS (err u108))
 (define-constant ERR_INSUFFICIENT_BALANCE (err u109))
+(define-constant ERR_TIME_LOCK_NOT_EXPIRED (err u110))
+(define-constant ERR_INVALID_TIME_LOCK (err u111))
 
 (define-data-var owner-count uint u0)
 (define-data-var required-confirmations uint u0)
 (define-data-var transaction-count uint u0)
+(define-data-var time-lock-duration uint u144)
 
 (define-map owners principal bool)
 (define-map owner-index principal uint)
@@ -23,7 +26,9 @@
     destination: principal,
     amount: uint,
     executed: bool,
-    confirmation-count: uint
+    confirmation-count: uint,
+    created-at: uint,
+    executable-at: uint
   }
 )
 
@@ -47,6 +52,15 @@
       (required (var-get required-confirmations))
     )
     (>= (get confirmation-count tx) required)
+  )
+)
+
+(define-private (is-time-lock-expired (tx-id uint))
+  (let
+    (
+      (tx (unwrap! (map-get? transactions tx-id) false))
+    )
+    (>= stacks-block-height (get executable-at tx))
   )
 )
 
@@ -98,6 +112,8 @@
   (let
     (
       (tx-id (var-get transaction-count))
+      (current-block stacks-block-height)
+      (time-lock (var-get time-lock-duration))
     )
     (asserts! (is-owner tx-sender) ERR_NOT_OWNER)
     (asserts! (not (is-eq destination 'SP000000000000000000002Q6VF78)) ERR_ZERO_ADDRESS)
@@ -108,7 +124,9 @@
         destination: destination,
         amount: amount,
         executed: false,
-        confirmation-count: u0
+        confirmation-count: u0,
+        created-at: current-block,
+        executable-at: (+ current-block time-lock)
       }
     )
     
@@ -163,6 +181,7 @@
     (asserts! (is-owner tx-sender) ERR_NOT_OWNER)
     (asserts! (not (get executed tx)) ERR_TX_ALREADY_EXECUTED)
     (asserts! (is-confirmed tx-id) ERR_INSUFFICIENT_CONFIRMATIONS)
+    (asserts! (is-time-lock-expired tx-id) ERR_TIME_LOCK_NOT_EXPIRED)
     (asserts! (>= (stx-get-balance (as-contract tx-sender)) (get amount tx)) ERR_INSUFFICIENT_BALANCE)
     
     (map-set transactions tx-id
@@ -225,5 +244,45 @@
   (match (map-get? transactions tx-id)
     tx (get confirmation-count tx)
     u0
+  )
+)
+
+(define-public (set-time-lock-duration (new-duration uint))
+  (let
+    (
+      (tx-id (var-get transaction-count))
+    )
+    (asserts! (is-owner tx-sender) ERR_NOT_OWNER)
+    (asserts! (> new-duration u0) ERR_INVALID_TIME_LOCK)
+    (asserts! (<= new-duration u1008) ERR_INVALID_TIME_LOCK)
+    
+    (var-set time-lock-duration new-duration)
+    (ok true)
+  )
+)
+
+(define-read-only (get-time-lock-duration)
+  (var-get time-lock-duration)
+)
+
+(define-read-only (get-transaction-time-lock (tx-id uint))
+  (match (map-get? transactions tx-id)
+    tx (some { 
+      created-at: (get created-at tx),
+      executable-at: (get executable-at tx),
+      is-executable: (>= stacks-block-height (get executable-at tx))
+    })
+    none
+  )
+)
+
+(define-read-only (is-executable (tx-id uint))
+  (match (map-get? transactions tx-id)
+    tx (and 
+      (>= (get confirmation-count tx) (var-get required-confirmations))
+      (not (get executed tx))
+      (>= stacks-block-height (get executable-at tx))
+    )
+    false
   )
 )
