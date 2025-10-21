@@ -10,11 +10,15 @@
 (define-constant ERR_INSUFFICIENT_BALANCE (err u109))
 (define-constant ERR_TIME_LOCK_NOT_EXPIRED (err u110))
 (define-constant ERR_INVALID_TIME_LOCK (err u111))
+(define-constant ERR_TX_EXPIRED (err u112))
+(define-constant ERR_TX_ALREADY_CANCELLED (err u113))
+(define-constant ERR_INVALID_EXPIRATION_DURATION (err u114))
 
 (define-data-var owner-count uint u0)
 (define-data-var required-confirmations uint u0)
 (define-data-var transaction-count uint u0)
 (define-data-var time-lock-duration uint u144)
+(define-data-var expiration-duration uint u2016)
 
 (define-map owners principal bool)
 (define-map owner-index principal uint)
@@ -34,6 +38,11 @@
 
 (define-map confirmations
   { tx-id: uint, owner: principal }
+  bool
+)
+
+(define-map cancelled-transactions
+  uint
   bool
 )
 
@@ -62,6 +71,21 @@
     )
     (>= stacks-block-height (get executable-at tx))
   )
+)
+
+(define-private (is-transaction-expired (tx-id uint))
+  (let
+    (
+      (tx (unwrap! (map-get? transactions tx-id) false))
+      (expiration-window (var-get expiration-duration))
+      (expiration-block (+ (get created-at tx) expiration-window))
+    )
+    (>= stacks-block-height expiration-block)
+  )
+)
+
+(define-private (is-transaction-cancelled (tx-id uint))
+  (default-to false (map-get? cancelled-transactions tx-id))
 )
 
 (define-private (validate-owner-uniqueness (owner principal) (existing-owners (list 50 principal)))
@@ -180,14 +204,16 @@
     )
     (asserts! (is-owner tx-sender) ERR_NOT_OWNER)
     (asserts! (not (get executed tx)) ERR_TX_ALREADY_EXECUTED)
+    (asserts! (not (is-transaction-cancelled tx-id)) ERR_TX_EXPIRED)
+    (asserts! (not (is-transaction-expired tx-id)) ERR_TX_EXPIRED)
     (asserts! (is-confirmed tx-id) ERR_INSUFFICIENT_CONFIRMATIONS)
     (asserts! (is-time-lock-expired tx-id) ERR_TIME_LOCK_NOT_EXPIRED)
     (asserts! (>= (stx-get-balance (as-contract tx-sender)) (get amount tx)) ERR_INSUFFICIENT_BALANCE)
-    
+
     (map-set transactions tx-id
       (merge tx { executed: true })
     )
-    
+
     (as-contract (stx-transfer? (get amount tx) tx-sender (get destination tx)))
   )
 )
@@ -255,8 +281,34 @@
     (asserts! (is-owner tx-sender) ERR_NOT_OWNER)
     (asserts! (> new-duration u0) ERR_INVALID_TIME_LOCK)
     (asserts! (<= new-duration u1008) ERR_INVALID_TIME_LOCK)
-    
+
     (var-set time-lock-duration new-duration)
+    (ok true)
+  )
+)
+
+(define-public (set-expiration-duration (new-duration uint))
+  (begin
+    (asserts! (is-owner tx-sender) ERR_NOT_OWNER)
+    (asserts! (> new-duration u0) ERR_INVALID_EXPIRATION_DURATION)
+    (asserts! (<= new-duration u10080) ERR_INVALID_EXPIRATION_DURATION)
+
+    (var-set expiration-duration new-duration)
+    (ok true)
+  )
+)
+
+(define-public (cancel-expired-transaction (tx-id uint))
+  (let
+    (
+      (tx (unwrap! (map-get? transactions tx-id) ERR_TX_NOT_FOUND))
+    )
+    (asserts! (is-owner tx-sender) ERR_NOT_OWNER)
+    (asserts! (not (get executed tx)) ERR_TX_ALREADY_EXECUTED)
+    (asserts! (not (is-transaction-cancelled tx-id)) ERR_TX_ALREADY_CANCELLED)
+    (asserts! (is-transaction-expired tx-id) ERR_TX_EXPIRED)
+
+    (map-set cancelled-transactions tx-id true)
     (ok true)
   )
 )
@@ -278,11 +330,44 @@
 
 (define-read-only (is-executable (tx-id uint))
   (match (map-get? transactions tx-id)
-    tx (and 
+    tx (and
       (>= (get confirmation-count tx) (var-get required-confirmations))
       (not (get executed tx))
       (>= stacks-block-height (get executable-at tx))
     )
     false
+  )
+)
+
+(define-read-only (get-expiration-duration)
+  (var-get expiration-duration)
+)
+
+(define-read-only (is-transaction-expired-read (tx-id uint))
+  (match (map-get? transactions tx-id)
+    tx (let
+      (
+        (expiration-window (var-get expiration-duration))
+        (expiration-block (+ (get created-at tx) expiration-window))
+      )
+      (>= stacks-block-height expiration-block)
+    )
+    false
+  )
+)
+
+(define-read-only (is-transaction-cancelled-read (tx-id uint))
+  (default-to false (map-get? cancelled-transactions tx-id))
+)
+
+(define-read-only (get-transaction-expiration-info (tx-id uint))
+  (match (map-get? transactions tx-id)
+    tx (some {
+      created-at: (get created-at tx),
+      expiration-block: (+ (get created-at tx) (var-get expiration-duration)),
+      is-expired: (>= stacks-block-height (+ (get created-at tx) (var-get expiration-duration))),
+      is-cancelled: (is-transaction-cancelled tx-id)
+    })
+    none
   )
 )
