@@ -64,6 +64,44 @@
   )
 )
 
+(define-read-only (get-execution-readiness (tx-id uint))
+  (match (map-get? transactions tx-id)
+    tx (let
+      (
+        (required (var-get required-confirmations))
+        (conf (get confirmation-count tx))
+        (executed (get executed tx))
+        (executable-at (get executable-at tx))
+        (created-at (get created-at tx))
+        (expiration-window (var-get expiration-duration))
+        (expiration-block (+ created-at expiration-window))
+        (current stacks-block-height)
+        (wallet-balance (stx-get-balance (as-contract tx-sender)))
+        (amount (get amount tx))
+        (is-cancelled (default-to false (map-get? cancelled-transactions tx-id)))
+        (is-expired (>= current expiration-block))
+        (time-lock-passed (>= current executable-at))
+        (time-lock-remaining (if (>= current executable-at) u0 (- executable-at current)))
+        (balance-sufficient (>= wallet-balance amount))
+        (can-execute (and (>= conf required) (not executed) time-lock-passed (not is-expired) (not is-cancelled) balance-sufficient))
+      )
+      (some {
+        exists: true,
+        can-execute: can-execute,
+        confirmations: conf,
+        required: required,
+        executed: executed,
+        is-time-lock-expired: time-lock-passed,
+        time-lock-remaining: time-lock-remaining,
+        is-expired: is-expired,
+        is-cancelled: is-cancelled,
+        balance-sufficient: balance-sufficient
+      })
+    )
+    none
+  )
+)
+
 (define-private (is-time-lock-expired (tx-id uint))
   (let
     (
