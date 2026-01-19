@@ -13,12 +13,16 @@
 (define-constant ERR_TX_EXPIRED (err u112))
 (define-constant ERR_TX_ALREADY_CANCELLED (err u113))
 (define-constant ERR_INVALID_EXPIRATION_DURATION (err u114))
+(define-constant ERR_INVALID_NEW_OWNER (err u200))
+(define-constant ERR_TARGET_NOT_OWNER (err u201))
+(define-constant ERR_REPLACEMENT_NOT_FOUND (err u202))
 
 (define-data-var owner-count uint u0)
 (define-data-var required-confirmations uint u0)
 (define-data-var transaction-count uint u0)
 (define-data-var time-lock-duration uint u144)
 (define-data-var expiration-duration uint u2016)
+(define-data-var replacement-count uint u0)
 
 (define-map owners principal bool)
 (define-map owner-index principal uint)
@@ -43,6 +47,22 @@
 
 (define-map cancelled-transactions
   uint
+  bool
+)
+
+(define-map owner-replacements
+  uint
+  {
+    old-owner: principal,
+    new-owner: principal,
+    executed: bool,
+    confirmation-count: uint,
+    created-at: uint
+  }
+)
+
+(define-map replacement-confirmations
+  { req-id: uint, owner: principal }
   bool
 )
 
@@ -408,4 +428,100 @@
     })
     none
   )
+)
+
+
+(define-public (request-owner-replacement (old-owner principal) (new-owner principal))
+  (let
+    (
+      (req-id (var-get replacement-count))
+    )
+    (asserts! (is-owner tx-sender) ERR_NOT_OWNER)
+    (asserts! (is-owner old-owner) ERR_TARGET_NOT_OWNER)
+    (asserts! (not (is-owner new-owner)) ERR_INVALID_NEW_OWNER)
+    (asserts! (not (is-eq new-owner 'SP000000000000000000002Q6VF78)) ERR_INVALID_NEW_OWNER)
+    
+    (map-set owner-replacements req-id
+      {
+        old-owner: old-owner,
+        new-owner: new-owner,
+        executed: false,
+        confirmation-count: u0,
+        created-at: stacks-block-height
+      }
+    )
+    (var-set replacement-count (+ req-id u1))
+    (ok req-id)
+  )
+)
+
+(define-public (confirm-replacement (req-id uint))
+  (let
+    (
+      (req (unwrap! (map-get? owner-replacements req-id) ERR_REPLACEMENT_NOT_FOUND))
+      (already-confirmed (default-to false (map-get? replacement-confirmations { req-id: req-id, owner: tx-sender })))
+    )
+    (asserts! (is-owner tx-sender) ERR_NOT_OWNER)
+    (asserts! (not already-confirmed) ERR_ALREADY_CONFIRMED)
+    (asserts! (not (get executed req)) ERR_TX_ALREADY_EXECUTED)
+    
+    (map-set replacement-confirmations { req-id: req-id, owner: tx-sender } true)
+    (map-set owner-replacements req-id
+      (merge req { confirmation-count: (+ (get confirmation-count req) u1) })
+    )
+    (ok true)
+  )
+)
+
+(define-public (revoke-replacement (req-id uint))
+  (let
+    (
+      (req (unwrap! (map-get? owner-replacements req-id) ERR_REPLACEMENT_NOT_FOUND))
+      (already-confirmed (default-to false (map-get? replacement-confirmations { req-id: req-id, owner: tx-sender })))
+    )
+    (asserts! (is-owner tx-sender) ERR_NOT_OWNER)
+    (asserts! already-confirmed ERR_TX_NOT_FOUND)
+    (asserts! (not (get executed req)) ERR_TX_ALREADY_EXECUTED)
+    
+    (map-delete replacement-confirmations { req-id: req-id, owner: tx-sender })
+    (map-set owner-replacements req-id
+      (merge req { confirmation-count: (- (get confirmation-count req) u1) })
+    )
+    (ok true)
+  )
+)
+
+(define-public (finalize-replacement (req-id uint))
+  (let
+    (
+      (req (unwrap! (map-get? owner-replacements req-id) ERR_REPLACEMENT_NOT_FOUND))
+      (required (var-get required-confirmations))
+      (old-owner (get old-owner req))
+      (new-owner (get new-owner req))
+      (old-index (unwrap! (map-get? owner-index old-owner) ERR_TARGET_NOT_OWNER))
+    )
+    (asserts! (is-owner tx-sender) ERR_NOT_OWNER)
+    (asserts! (not (get executed req)) ERR_TX_ALREADY_EXECUTED)
+    (asserts! (>= (get confirmation-count req) required) ERR_INSUFFICIENT_CONFIRMATIONS)
+    (asserts! (is-owner old-owner) ERR_TARGET_NOT_OWNER)
+    
+    (map-set owner-replacements req-id (merge req { executed: true }))
+    
+    (map-delete owners old-owner)
+    (map-delete owner-index old-owner)
+    
+    (map-set owners new-owner true)
+    (map-set owner-index new-owner old-index)
+    (map-set index-to-owner old-index new-owner)
+    
+    (ok true)
+  )
+)
+
+(define-read-only (get-replacement-request (req-id uint))
+  (map-get? owner-replacements req-id)
+)
+
+(define-read-only (is-replacement-confirmed (req-id uint) (owner principal))
+  (default-to false (map-get? replacement-confirmations { req-id: req-id, owner: owner }))
 )
