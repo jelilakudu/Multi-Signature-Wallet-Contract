@@ -525,3 +525,17 @@
 (define-read-only (is-replacement-confirmed (req-id uint) (owner principal))
   (default-to false (map-get? replacement-confirmations { req-id: req-id, owner: owner }))
 )
+
+(define-public (batch-confirm-transactions (tx-ids (list 20 uint)))
+  (begin
+    (asserts! (is-owner tx-sender) ERR_NOT_OWNER)
+    (fold confirm-transaction-iter tx-ids (ok true))
+  )
+)
+
+(define-private (confirm-transaction-iter (tx-id uint) (previous-result (response bool uint)))
+  (match previous-result
+    prev-ok (confirm-transaction tx-id)
+    prev-err previous-result
+  )
+)
